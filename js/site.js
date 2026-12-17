@@ -1,5 +1,6 @@
-/* Majal Al-Bena — site behaviour. No framework, no WebGL, no 3D: the home scene is flat image layers.
-   Content, links and the finished building work without this file. */
+/* Majal Al-Bena — site behaviour. No framework. The home scenes are films rendered in Blender and scrubbed by
+   the scroll on a canvas; a still stands in whenever a film cannot or should not run.
+   Content, links and the still work without this file. */
 (() => {
   "use strict";
   const d = document, html = d.documentElement;
@@ -10,11 +11,12 @@
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const lerp = (a, b, t) => a + (b - a) * t;
   const ease = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  const HERE = new URL(".", (d.currentScript && d.currentScript.src) || location.href);
   html.classList.add("fx"); // effects may hide text only once this file runs (no JS: everything visible)
 
   /* ---------------------------------------------------------- header */
   const head = d.querySelector("[data-head]");
-  const bld = d.querySelector("[data-bld]");
+  const bld = d.querySelector('[data-scn="hero"]');
   function headState() { head && head.classList.toggle("is-solid", scrollY > (bld ? 40 : 30)); }
   addEventListener("scroll", headState, { passive: true });
   headState();
@@ -55,85 +57,176 @@
     rvs.forEach(el => io.observe(el));
   } else rvs.forEach(el => el.classList.add("is-in"));
 
-  /* ---------------------------------------------------------- opening scene: the building is built with the scroll
-     Flat layers (generated stills) moved with transform / opacity / masks. Scroll-linked only, no wheel capture;
-     the copy and buttons never move while being read. Reduced motion: the finished building, static. */
-  let bldCtl = null;
-  if (bld) bldCtl = initBld(bld);
-  function initBld(root) {
-    const gear = root.querySelector("[data-bld-gear]");
-    const layers = [...root.querySelectorAll(".bl[data-depth]")].map(el => ({ el, d: +el.dataset.depth }));
-    const steps = [...root.querySelectorAll("[data-bld-steps] li")], bar = root.querySelector("[data-bld-bar]");
-    const dir = rtl ? 1 : -1; // the scene is mirrored in English
-    const seg = (p, a, b) => clamp((p - a) / (b - a), 0, 1);
-    const sm = t => t * t * (3 - 2 * t);
-    let on = false, raf = 0, seen = true, step = -1;
-    let tx = 0, ty = 0, mx = 0, my = 0, pmx = 0, sw = 0, swv = 0;
-    const st = root.style;
-    // a layer that fails to load is hidden instead of showing a broken-image box; the copy is unaffected
-    root.querySelectorAll(".bld-scene img").forEach(im => {
-      const hide = () => { im.style.visibility = "hidden"; };
-      if (im.complete && im.naturalWidth === 0 && im.currentSrc) hide(); else im.addEventListener("error", hide);
-    });
+  /* ---------------------------------------------------------- scenes: films scrubbed by the scroll
+     Three films rendered in Blender (the building, the table of sectors, the closing shot) are drawn on a canvas as a
+     pure function of scroll progress, so scrolling back plays them backwards. Scroll-linked only, no wheel capture.
+     Frames load coarse-to-fine, only when the section is near, and the nearest loaded frame is shown: a slow network
+     or a fast scroll gives fewer steps, never a blank stage. Reduced motion, Save-Data, very low memory or too many
+     missing frames: a finished still and normal page height. */
+  const conn = navigator.connection || {};
+  const lowEnd = conn.saveData || (navigator.deviceMemory && navigator.deviceMemory < 2);
+  const ss = (x, a, b) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
+  const scenes = {};
+  function scrub(root, o) {
+    const canvas = root.querySelector("canvas"), stick = root.querySelector(".scn-stick"), view = root.querySelector(".scn-view");
+    const SETS = { d: { n: +root.dataset.fd, w: 1600, h: 900, ax: .3, ay: .5 }, m: { n: +root.dataset.fm, w: 810, h: 1440, ax: .5, ay: .62 } };
+    let ctx = null; try { ctx = canvas.getContext("2d", { alpha: false }); } catch (e) { /* static */ }
+    let on = false, broken = false, near = !!o.eager, raf = 0, p = 0, want = 0, shown = -1, key = "", set = null, imgs = [], ok = [], gen = 0, cw = 0, ch = 0;
+    const st = { key: "", set: null, vw: 0, vh: 0, vx: 0, vy: 0 };
+    const pick = () => (innerWidth / innerHeight < 0.9 ? "m" : "d");
+    const url = (k, i) => new URL(`../assets/${root.dataset.dir}/${k}/f_${String(i).padStart(3, "0")}.webp`, HERE).href;
     function progress() {
       const r = root.getBoundingClientRect(), span = r.height - innerHeight;
       return span > 4 ? clamp(-r.top / span, 0, 1) : 0;
     }
+    function load(k) {
+      key = st.key = k; set = st.set = SETS[k]; root.dataset.set = k;
+      const n = set.n, g = ++gen; imgs = new Array(n); ok = new Array(n).fill(false); shown = -1;
+      root.classList.remove("is-film");
+      // coarse to fine: where the visitor is now, then every 16th, 8th, 4th, 2nd frame, then the rest
+      const order = [], seen = new Set(), here = Math.round((o.map ? o.map(progress()) : progress()) * (n - 1));
+      const add = i => { if (i >= 0 && i < n && !seen.has(i)) { seen.add(i); order.push(i); } };
+      add(here); add(0); add(n - 1);
+      for (const stp of [16, 8, 4, 2, 1]) for (let i = 0; i < n; i += stp) add(i);
+      let next = 0, live = 0, bad = 0;
+      const get = (i, again) => {
+        const im = new Image(); im.decoding = "async";
+        im.onload = () => { live--; if (g !== gen) return; imgs[i] = im; ok[i] = true; root.classList.add("is-film"); shown = -1; kick(); pump(); };
+        im.onerror = () => {
+          if (g !== gen) return void live--;
+          if (!again) return void setTimeout(() => get(i, true), 700);      // one retry: a busy server may drop a burst
+          live--; if (++bad > Math.max(8, n * .06)) return fail(); pump();
+        };
+        im.src = url(k, i) + (again ? "?r=1" : "");
+      };
+      const pump = () => { while (g === gen && live < 5 && next < order.length) { live++; get(order[next++]); } };
+      pump();
+    }
+    // too many frames missing: the film would stutter, so the section becomes its still instead
+    function fail() { gen++; on = false; broken = true; root.classList.remove("is-live", "is-film"); root.classList.add("is-static"); o.off && o.off(); }
+    function nearest(i) {
+      if (ok[i]) return i;
+      for (let k = 1; k < set.n; k++) { if (i - k >= 0 && ok[i - k]) return i - k; if (i + k < set.n && ok[i + k]) return i + k; }
+      return -1;
+    }
+    function size() {
+      const r = view.getBoundingClientRect(), s0 = stick.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+      st.vw = r.width; st.vh = r.height; st.vx = r.left - s0.left; st.vy = r.top - s0.top; st.sw = s0.width; st.sh = s0.height;
+      const w = Math.round(Math.min(r.width * dpr, set.w * 1.25)), h = Math.round(w * r.height / r.width);
+      if (w !== cw || h !== ch) { canvas.width = cw = w; canvas.height = ch = h; shown = -1; }
+    }
+    function draw(i) {
+      const im = imgs[i], s = Math.max(cw / set.w, ch / set.h), w = set.w * s, h = set.h * s;
+      ctx.drawImage(im, (cw - w) * set.ax, (ch - h) * set.ay, w, h);      // same maths as object-fit: cover + object-position
+    }
     function frame() {
       raf = 0; if (!on) return;
-      const p = progress();
-      // A 0-15%: base and first columns · B 15-46%: the frame rises floor by floor · C 46-80%: the envelope, zone by zone · D: settle
-      let s;
-      if (p < 0.15) s = lerp(0.2, 0.26, sm(p / 0.15));   // base slab and the first column stubs are there from the start
-      else if (p < 0.30) s = lerp(0.26, 0.47, sm(seg(p, 0.15, 0.30)));
-      else if (p < 0.34) s = 0.47;
-      else s = lerp(0.47, 1, sm(seg(p, 0.34, 0.46)));
-      const z1 = sm(seg(p, 0.46, 0.62)), z2 = sm(seg(p, 0.55, 0.71)), z3 = sm(seg(p, 0.63, 0.80));
-      const k = lerp(0.22, 1, sm(seg(p, 0.12, 0.42)) * (1 - sm(seg(p, 0.62, 0.86))));  // hook down, then back up
-      st.setProperty("--s", s.toFixed(4));
-      st.setProperty("--z1", z1.toFixed(4)); st.setProperty("--z2", z2.toFixed(4)); st.setProperty("--z3", z3.toFixed(4));
-      st.setProperty("--so", (1 - sm(seg(p, 0.76, 0.82))).toFixed(3));
-      st.setProperty("--go", (0.2 * (1 - sm(seg(p, 0.40, 0.70)))).toFixed(3));  // faint target image of the finished building
-      st.setProperty("--co", lerp(1, 0.5, sm(seg(p, 0.84, 1))).toFixed(3));
-      st.setProperty("--iv", sm(seg(p, 0.86, 1)).toFixed(4));
-      gear.style.setProperty("--k", k.toFixed(4));
-      root.classList.toggle("is-built", p > 0.815);
-      root.classList.toggle("is-ground", p > 0.93);
-      const i = p < 0.15 ? 0 : p < 0.46 ? 1 : p < 0.8 ? 2 : 3;
-      if (i !== step) { step = i; steps.forEach((li, n) => li.classList.toggle("is-on", n <= i)); }
-      bar.style.setProperty("--p", p.toFixed(4));
-      // pointer depth (fine pointers) and a damped swing of the hook from that movement
-      mx = lerp(mx, tx, 0.08); my = lerp(my, ty, 0.08);
-      const vx = mx - pmx; pmx = mx;
-      swv += -0.035 * sw - 0.09 * swv - vx * 9 * dir;
-      sw = clamp(sw + swv, -3, 3);
-      layers.forEach(L => { L.el.style.transform = `translate3d(${(mx * L.d * dir).toFixed(2)}px,${(my * L.d * 0.6).toFixed(2)}px,0)`; });
-      gear.style.setProperty("--sw", sw.toFixed(3) + "deg");
-      if (Math.abs(mx - tx) > 0.002 || Math.abs(my - ty) > 0.002 || Math.abs(swv) > 0.002 || Math.abs(sw) > 0.01) kick();
-    }
-    const kick = () => { if (on && seen && !raf) raf = requestAnimationFrame(frame); };
-    const onMove = e => { if (e.pointerType !== "mouse") return; tx = (e.clientX / innerWidth) * 2 - 1; ty = (e.clientY / innerHeight) * 2 - 1; kick(); };
-    function enable() {
-      const want = !mqReduce.matches;
-      if (want === on) { kick(); return; }
-      on = want; root.classList.toggle("is-live", on);
-      if (on) kick();
-      else {
-        cancelAnimationFrame(raf); raf = 0;
-        ["--s", "--z1", "--z2", "--z3", "--so", "--co", "--go", "--iv"].forEach(v => st.removeProperty(v));
-        gear.style.removeProperty("--k"); gear.style.removeProperty("--sw");
-        layers.forEach(L => L.el.style.transform = "");
-        root.classList.remove("is-built", "is-ground");
+      want = progress();
+      p = Math.abs(want - p) < .0006 ? want : p + (want - p) * .16;        // a short glide, so wheel steps read as camera movement
+      if (set) {
+        const i = nearest(Math.round((o.map ? o.map(p) : p) * (set.n - 1)));
+        if (i >= 0 && i !== shown) { draw(i); shown = i; }
       }
+      o.on && o.on(p, st);
+      if (p !== want) kick();
     }
-    if ("IntersectionObserver" in window) new IntersectionObserver(es => { seen = es[0].isIntersecting; kick(); }).observe(root);
+    const kick = () => { if (on && !raf) raf = requestAnimationFrame(frame); };
+    function enable() {
+      const k = pick(), can = !mqReduce.matches && !lowEnd && !broken;
+      on = can && !!ctx && SETS[k].n > 1;
+      root.classList.toggle("is-live", on); root.classList.toggle("is-static", !on && !(can && o.stills && o.stills(true)));
+      if (!on) { root.classList.remove("is-film"); gen++; key = ""; if (!(can && o.stills)) o.off && o.off(); return; }
+      o.stills && o.stills(false);
+      if (!near) return;                                                   // frames wait until the section is close
+      if (k !== key) load(k);
+      size(); p = progress(); kick();
+    }
+    if (!near && "IntersectionObserver" in window) {
+      const io = new IntersectionObserver(es => { if (es.some(en => en.isIntersecting)) { near = true; io.disconnect(); enable(); } }, { rootMargin: "150% 0px" });
+      io.observe(root);
+    } else near = true;
     addEventListener("scroll", kick, { passive: true });
-    addEventListener("resize", kick);
-    if (mqFine.matches) addEventListener("pointermove", onMove, { passive: true });
+    let rz = 0;
+    addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(enable, 120); if (on && near && set) { size(); kick(); } });
     mqReduce.addEventListener("change", enable);
     enable();
     return { kick, enable };
   }
+
+  /* a slight drift of the picture with the mouse (fine pointers only, never on touch): the scene has depth, the copy stays put */
+  const DRIFT = 1.014, drift = mqFine.matches && !mqReduce.matches;
+  if (drift) d.querySelectorAll(".scn-stick").forEach(stk => {
+    const v = stk.querySelector(".scn-view"); let rf = 0, mx = 0, my = 0;
+    const put = () => { rf = 0; v.style.setProperty("--mx", mx.toFixed(3)); v.style.setProperty("--my", my.toFixed(3)); };
+    stk.addEventListener("pointermove", e => { if (e.pointerType !== "mouse") return; const r = stk.getBoundingClientRect(); mx = (e.clientX - r.left) / r.width - .5; my = (e.clientY - r.top) / r.height - .5; if (!rf) rf = requestAnimationFrame(put); }, { passive: true });
+    stk.addEventListener("pointerleave", () => { mx = my = 0; if (!rf) rf = requestAnimationFrame(put); });
+  });
+
+  /* the building: captions about the company, then the entrance becomes the frame of a real project photograph */
+  const hero = d.querySelector('[data-scn="hero"]');
+  if (hero) {
+    const hand = hero.querySelector("[data-hand]"), fig = hero.querySelector("[data-hand-fig]"), cap = hero.querySelector("[data-hand-cap]"), bg = hero.querySelector(".hand-bg");
+    const ar = +hand.dataset.ar, FILM_END = .80;                         // the film takes the first 80% of the track
+    let stage = -1, open = -1, still = -1;
+    const off = () => { delete hero.dataset.stage; hand.classList.remove("is-open"); fig.removeAttribute("style"); bg.style.opacity = ""; hand.style.visibility = ""; fig.style.setProperty("--ar", `${ar}`); };
+    scenes.hero = scrub(hero, {
+      eager: true,
+      map: p => Math.min(1, p / FILM_END),
+      off,
+      on(p, v) {
+        const q = Math.min(1, p / FILM_END), g = ss(p, FILM_END + .01, .95);
+        const s = q < .16 ? 1 : q > .30 && q < .48 ? 2 : q > .52 && q < .72 ? 3 : q > .76 && q < .885 ? 4 : 0;   // each caption waits until the load has left its side of the sky
+        if (s !== stage) { stage = s; hero.dataset.stage = s; }
+        // where the entrance glazing is on screen (the canvas covers the view like object-fit: cover)
+        const R = hero.dataset["rect" + (v.key === "m" ? "M" : "D")].split(",").map(Number), f = v.set;
+        const sc = Math.max(v.vw / f.w, v.vh / f.h), ox = (v.vw - f.w * sc) * f.ax, oy = (v.vh - f.h * sc) * f.ay;
+        let x0 = ox + R[0] * f.w * sc, x1 = ox + R[2] * f.w * sc; const y0 = v.vy + oy + R[1] * f.h * sc, y1 = v.vy + oy + R[3] * f.h * sc;
+        if (!rtl && v.key === "d") { const a = v.vw - x1, b = v.vw - x0; x0 = a; x1 = b; }      // the English desktop view is mirrored
+        if (drift) { const cx = v.vw / 2; x0 = cx + (x0 - cx) * DRIFT; x1 = cx + (x1 - cx) * DRIFT; }   // the picture is a touch larger where it follows the mouse
+        x0 += v.vx; x1 += v.vx;
+        const yc = v.vy + v.vh / 2, Y0 = drift ? yc + (y0 - yc) * DRIFT : y0, Y1 = drift ? yc + (y1 - yc) * DRIFT : y1;
+        // where the photograph ends up: whole, in its own proportions, above its caption
+        const pad = Math.max(16, v.sw * .04), top = (head ? head.offsetHeight : 64) + 14, room = v.sh - top - cap.offsetHeight - 26;
+        const tw = Math.min(v.sw - pad * 2, room * ar), th = tw / ar, tx = (v.sw - tw) / 2, ty = top + Math.max(0, (room - th) / 2);
+        const e2 = ease(g);
+        fig.style.cssText = `left:${lerp(x0, tx, e2).toFixed(1)}px;top:${lerp(Y0, ty, e2).toFixed(1)}px;width:${lerp(x1 - x0, tw, e2).toFixed(1)}px;height:${lerp(Y1 - Y0, th, e2).toFixed(1)}px;opacity:${ss(q, .965, 1).toFixed(3)}`;
+        cap.style.top = (ty + th + 14).toFixed(1) + "px";
+        bg.style.opacity = ss(g, .1, .75).toFixed(3);
+        hand.style.visibility = q > .96 ? "visible" : "hidden";
+        const op = g > .8 ? 1 : 0; if (op !== open) { open = op; hand.classList.toggle("is-open", !!op); }
+        const hd = q > .88 ? 1 : 0; if (hd !== still) { still = hd; hero.classList.toggle("is-hand", !!hd); }   // the picture stops following the mouse before the hand-over
+      }
+    });
+  }
+
+  /* the table of sectors: the film on wide screens, five stills that follow the scroll on phones */
+  const sect = d.querySelector('[data-scn="sect"]');
+  if (sect) {
+    const n = sect.querySelectorAll("[data-sx]").length;
+    let cur = -1, stillsOn = false;
+    const setStage = p => { const u = p * (n - 1), i = Math.round(u), s = Math.abs(u - i) < .34 ? i + 1 : 0; if (s !== cur) { cur = s; sect.dataset.stage = s; if (s) sect.dataset.at = s; } };
+    const onScroll = () => { if (!stillsOn) return; const r = sect.getBoundingClientRect(), span = r.height - innerHeight; const p = span > 4 ? clamp(-r.top / span, 0, 1) : 0; const i = Math.round(p * (n - 1)) + 1; if (i !== cur) { cur = i; sect.dataset.stage = i; sect.dataset.at = i; } };
+    addEventListener("scroll", onScroll, { passive: true });
+    scenes.sect = scrub(sect, {
+      on: p => setStage(p),
+      off() { stillsOn = false; sect.classList.remove("is-stills"); delete sect.dataset.stage; delete sect.dataset.at; cur = -1; },
+      stills(yes) { stillsOn = yes; sect.classList.toggle("is-stills", yes); cur = -1; if (yes) onScroll(); return yes; }
+    });
+  }
+
+  /* the closing shot: the camera pulls back, then the invitation appears in the open sky */
+  const closeScn = d.querySelector('[data-scn="close"]');
+  if (closeScn) {
+    let o2 = -1;
+    scenes.close = scrub(closeScn, { on(p) { const v = p > .58 ? 1 : 0; if (v !== o2) { o2 = v; closeScn.classList.toggle("is-open", !!v); } }, off() { closeScn.classList.remove("is-open"); } });
+  }
+
+  /* one timeline per block: image, title and data come in on one timing when the block arrives */
+  const tls = d.querySelectorAll(".tl");
+  if ("IntersectionObserver" in window && !mqReduce.matches) {
+    const io2 = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) { en.target.classList.add("is-in"); io2.unobserve(en.target); } }), { rootMargin: "0px 0px -18% 0px" });
+    tls.forEach(el => io2.observe(el));
+  } else tls.forEach(el => el.classList.add("is-in"));
 
   /* ---------------------------------------------------------- brand pointer: the original Majal symbol
      Mouse / fine pointers only. The system pointer is hidden only after the symbol has loaded and the mouse has moved,
@@ -143,7 +236,7 @@
     if (!mqFine.matches || matchMedia("(forced-colors: active)").matches) return;
     const brandImg = d.querySelector(".brand img"); if (!brandImg) return;
     const el = d.createElement("div"); el.className = "cur"; el.setAttribute("aria-hidden", "true");
-    const im = new Image(); im.alt = ""; im.width = 26; im.height = 31;
+    const im = new Image(); im.alt = ""; im.width = 20; im.height = 24;
     let armed = false, live = false, x = -99, y = -99, raf = 0, last = null;
     im.onload = () => { el.appendChild(im); d.body.appendChild(el); armed = true; };
     im.src = brandImg.getAttribute("src").replace("logo-rev.svg", "mark.svg");
@@ -197,89 +290,52 @@
   function sceneIn() { if (bld) requestAnimationFrame(() => bld.classList.add("is-in")); }
 
   function runIntro() {
-    const svg = intro.querySelector("svg");
-    const wrap = intro.querySelector("[data-intro-logo]"), tilt = intro.querySelector("[data-intro-tilt]");
-    const dim = svg.querySelector(".mk-dim"), lit = svg.querySelector(".mk-lit");
-    const rise = svg.querySelector(".mk-rise-r"), word = svg.querySelector(".mk-word"), shine = svg.querySelector(".mk-sheen");
-    const skip = intro.querySelector("[data-intro-skip]");
-    const brand = d.querySelector(".brand img");
-    const anims = []; let ended = false, handing = false;
-    const canAnimate = typeof Element.prototype.animate === "function";
-    const A = (el, kf, o) => { if (!canAnimate || !el) return null; const a = el.animate(kf, Object.assign({ fill: "both", easing: "cubic-bezier(.2,.7,.1,1)" }, o)); anims.push(a); return a; };
-    try { sessionStorage.setItem("mb-intro-v3", "1"); } catch (e) { /* private mode: the intro may repeat, still capped */ }
-    if (canAnimate) {
-      rise.setAttribute("transform", "");
-      lit.setAttribute("mask", "url(#mk-rise)");
-      A(dim, [{ opacity: 0 }, { opacity: 0.24 }], { duration: 300 });
-      A(rise, [{ transform: "translateY(150px)" }, { transform: "translateY(-95px)" }], { delay: 250, duration: 780, easing: "cubic-bezier(.45,0,.2,1)" });
-      A(word, [{ opacity: 0, clipPath: "inset(0 50% 0 50%)" }, { opacity: 1, clipPath: "inset(0 0% 0 0%)" }], { delay: 880, duration: 480 });
-      A(shine, [{ opacity: 0, transform: "translateX(0px)" }, { opacity: 1, offset: 0.35 }, { opacity: 0, transform: "translateX(140px)" }], { delay: 920, duration: 620, easing: "ease-in-out" });
+    const v = intro.querySelector("[data-intro-v]"), skip = intro.querySelector("[data-intro-skip]");
+    const k = innerWidth / innerHeight < 0.8 ? "M" : "D";
+    const still = mqReduce.matches;
+    let handing = false, ended = false;
+    try { sessionStorage.setItem("mb-intro-v6", "1"); } catch (e) { /* private mode: it may repeat, still capped */ }
+    v.poster = intro.dataset["poster" + k];
+    const tCap = setTimeout(end, 6600);              // hard cap, whatever happens
+    let tStall = 0;
+    if (still) setTimeout(() => handoff(true), 900); // reduced motion: the final frame as a still, then straight in
+    else {
+      v.src = intro.dataset["src" + k];
+      v.addEventListener("ended", () => setTimeout(handoff, 260));       // a breath on the finished logo
+      v.addEventListener("error", () => handoff(true));
+      tStall = setTimeout(() => { if (v.currentTime < 0.2) handoff(true); }, 2200);   // slow network: do not hold the visitor
+      const pr = v.play(); if (pr && pr.catch) pr.catch(() => handoff(true));
     }
-    // light pointer response while the logo is on screen: a few degrees of tilt and a moving highlight
-    let tx = 0, ty = 0, mx = 0, my = 0, traf = 0;
-    const onMove = e => { tx = (e.clientX / innerWidth) * 2 - 1; ty = (e.clientY / innerHeight) * 2 - 1; if (!traf) traf = requestAnimationFrame(tiltTick); };
-    function tiltTick() {
-      traf = 0; mx = lerp(mx, tx, 0.12); my = lerp(my, ty, 0.12);
-      tilt.style.transform = `perspective(900px) rotateY(${mx * 6}deg) rotateX(${-my * 5}deg)`;
-      tilt.style.setProperty("--gx", `${50 + mx * 40}%`); tilt.style.setProperty("--gy", `${50 + my * 40}%`);
-      if (Math.abs(mx - tx) > 0.002 || Math.abs(my - ty) > 0.002) traf = requestAnimationFrame(tiltTick);
-    }
-    if (mqFine.matches) { addEventListener("pointermove", onMove, { passive: true }); tilt.classList.add("is-live"); }
-
-    const tHand = setTimeout(handoff, canAnimate ? 1750 : 300);
-    const tCap = setTimeout(end, 3200); // hard cap, whatever happens
-    skip.addEventListener("click", () => finishNow());
-    const onKey = e => { if (e.key === "Escape") finishNow(); };
+    skip.addEventListener("click", () => handoff(true));
+    const onKey = e => { if (e.key === "Escape") handoff(true); };
     addEventListener("keydown", onKey);
     skip.focus({ preventScroll: true });
 
-    function finishNow() { anims.forEach(a => { try { a.finish(); } catch (e) {} }); handoff(true); }
+    // The film ends on the logo. Then the whole panel lifts like a curtain and the site is underneath, already
+    // in place: no second logo is swapped in, so there is no jump in colour, size or position.
     function handoff(fast) {
-      if (handing) return; handing = true; clearTimeout(tHand);
-      removeEventListener("pointermove", onMove); tilt.style.transform = "";
-      lit.removeAttribute("mask");
-      sceneIn();
-      if (!canAnimate || !brand || mqReduce.matches) return end();
-      const a = wrap.getBoundingClientRect(), b = brand.getBoundingClientRect();
-      if (!a.width || !b.width) return end();
-      const s = b.width / a.width, dx = b.left - a.left, dy = b.top - a.top;
-      const dur = fast === true ? 360 : 620;
-      const m = wrap.animate([{ transform: "translate(0,0) scale(1)" }, { transform: `translate(${dx}px,${dy}px) scale(${s})` }],
-        { duration: dur, easing: "cubic-bezier(.65,0,.35,1)", fill: "forwards" });
-      intro.animate([{ backgroundColor: "rgba(27,33,23,1)" }, { backgroundColor: "rgba(27,33,23,0)" }], { duration: dur, easing: "ease-in", fill: "forwards" });
-      skip.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, fill: "forwards" });
-      intro.style.pointerEvents = "none";
-      m.finished.then(end, end);
+      if (handing) return; handing = true; clearTimeout(tStall);
+      intro.classList.add("is-leaving"); intro.style.pointerEvents = "none";
+      if (fast === true && !still) v.pause();
+      if (typeof intro.animate !== "function") { sceneIn(); return end(); }
+      const dur = still ? 380 : fast === true ? 620 : 1050;
+      setTimeout(sceneIn, dur * .28);                // the scene settles and the title rises as the curtain clears it
+      const a = still
+        ? intro.animate([{ opacity: 1 }, { opacity: 0 }], { duration: dur, fill: "forwards" })
+        : intro.animate([{ clipPath: "inset(0 0 0 0)" }, { clipPath: "inset(0 0 100% 0)" }], { duration: dur, easing: "cubic-bezier(.76,0,.24,1)", fill: "forwards" });
+      if (!still) v.animate([{ transform: "translateY(0)" }, { transform: "translateY(-7%)" }], { duration: dur, easing: "cubic-bezier(.76,0,.24,1)", fill: "forwards" });
+      a.finished.then(end, end);
     }
     function end() {
-      if (ended) return; ended = true; clearTimeout(tCap); clearTimeout(tHand);
-      removeEventListener("keydown", onKey); removeEventListener("pointermove", onMove);
+      if (ended) return; ended = true; clearTimeout(tCap); clearTimeout(tStall);
+      removeEventListener("keydown", onKey);
       const hadFocus = d.activeElement === skip;
       html.classList.remove("intro-on");
+      try { v.pause(); v.removeAttribute("src"); v.load(); } catch (e) {}
       intro.remove(); sceneIn();
       if (hadFocus) { const m = d.getElementById("main"); if (m) { m.setAttribute("tabindex", "-1"); m.focus({ preventScroll: true }); } }
-      bldCtl && bldCtl.kick();
+      scenes.hero && scenes.hero.kick();
     }
-  }
-
-  /* ---------------------------------------------------------- featured projects (home) */
-  const rows = d.querySelectorAll("[data-fp]");
-  const frames = d.querySelectorAll("[data-fp-frame]");
-  if (rows.length) {
-    let cur = 0;
-    const show = i => {
-      if (i === cur) return;
-      frames.forEach(f => f.classList.remove("was-on"));
-      frames[cur].classList.add("was-on"); frames[cur].classList.remove("is-on");
-      rows[cur].classList.remove("is-on");
-      cur = i; frames[i].classList.add("is-on"); rows[i].classList.add("is-on");
-    };
-    rows[0].classList.add("is-on");
-    rows.forEach(r => {
-      const i = +r.dataset.fp;
-      r.addEventListener("pointerenter", () => show(i));
-      r.addEventListener("focus", () => show(i));
-    });
   }
 
   /* ---------------------------------------------------------- projects filter */
@@ -326,5 +382,5 @@
   });
 
   /* ---------------------------------------------------------- bfcache */
-  addEventListener("pageshow", e => { if (e.persisted) { headState(); bldCtl && bldCtl.kick(); } });
+  addEventListener("pageshow", e => { if (e.persisted) { headState(); Object.values(scenes).forEach(c => c.kick()); } });
 })();
