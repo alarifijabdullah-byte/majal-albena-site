@@ -1,4 +1,5 @@
-/* Majal Al-Bena — site behaviour. No framework, no WebGL. Content and links work without this file. */
+/* Majal Al-Bena — site behaviour. No framework, no WebGL, no 3D: the home scene is flat image layers.
+   Content, links and the finished building work without this file. */
 (() => {
   "use strict";
   const d = document, html = d.documentElement;
@@ -9,12 +10,12 @@
   const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
   const lerp = (a, b, t) => a + (b - a) * t;
   const ease = t => t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
-  const saveData = !!(navigator.connection && navigator.connection.saveData);
+  html.classList.add("fx"); // effects may hide text only once this file runs (no JS: everything visible)
 
   /* ---------------------------------------------------------- header */
   const head = d.querySelector("[data-head]");
-  const cine = d.querySelector("[data-cine]");
-  function headState() { head && head.classList.toggle("is-solid", scrollY > (cine ? 40 : 30)); }
+  const bld = d.querySelector("[data-bld]");
+  function headState() { head && head.classList.toggle("is-solid", scrollY > (bld ? 40 : 30)); }
   addEventListener("scroll", headState, { passive: true });
   headState();
 
@@ -54,130 +55,118 @@
     rvs.forEach(el => io.observe(el));
   } else rvs.forEach(el => el.classList.add("is-in"));
 
-  /* ---------------------------------------------------------- background loops (muted, inline, never with sound)
-     - no source is attached until the frame is near the viewport, and never with reduced motion or Save-Data
-     - autoplay refusal leaves the poster and a working play button
-     - paused off screen and in hidden tabs; a user pause is respected until the user presses play */
-  const loops = [...d.querySelectorAll("video[data-loop]")].map(v => {
-    const box = v.closest("figure"), btn = box && box.querySelector("[data-pp]");
-    return { v, box, btn, user: null, seen: false, ok: true };
-  });
-  function setBtn(L, playing) {
-    if (!L.btn) return;
-    L.btn.setAttribute("aria-pressed", playing ? "true" : "false");
-    L.btn.querySelector(".pp-l").textContent = playing ? L.btn.dataset.lPause : L.btn.dataset.lPlay;
-    L.box.classList.toggle("is-playing", playing);
-  }
-  function attach(L) {
-    if (L.v.src) return;
-    const big = (L.box.getBoundingClientRect().width * (devicePixelRatio || 1)) > 1100;
-    const h264 = L.v.canPlayType('video/mp4; codecs="avc1.640028"'), vp9 = L.v.canPlayType('video/webm; codecs="vp9"');
-    L.v.src = (big ? L.v.dataset.srcL : L.v.dataset.srcS) + (h264 || !vp9 ? ".mp4" : ".webm");
-  }
-  function tryPlay(L) {
-    if (!L.ok) return;
-    attach(L);
-    const p = L.v.play();
-    if (p && p.catch) p.catch(() => setBtn(L, false));
-  }
-  const autoOK = () => !mqReduce.matches && !saveData;
-  loops.forEach(L => {
-    L.v.addEventListener("playing", () => setBtn(L, true));
-    L.v.addEventListener("pause", () => setBtn(L, false));
-    L.v.addEventListener("error", () => { L.ok = false; setBtn(L, false); L.box.classList.add("media-failed"); if (L.btn) L.btn.hidden = true; });
-    if (L.btn) L.btn.addEventListener("click", () => {
-      if (L.v.paused) { L.user = "play"; tryPlay(L); } else { L.user = "pause"; L.v.pause(); }
+  /* ---------------------------------------------------------- opening scene: the building is built with the scroll
+     Flat layers (generated stills) moved with transform / opacity / masks. Scroll-linked only, no wheel capture;
+     the copy and buttons never move while being read. Reduced motion: the finished building, static. */
+  let bldCtl = null;
+  if (bld) bldCtl = initBld(bld);
+  function initBld(root) {
+    const gear = root.querySelector("[data-bld-gear]");
+    const layers = [...root.querySelectorAll(".bl[data-depth]")].map(el => ({ el, d: +el.dataset.depth }));
+    const steps = [...root.querySelectorAll("[data-bld-steps] li")], bar = root.querySelector("[data-bld-bar]");
+    const dir = rtl ? 1 : -1; // the scene is mirrored in English
+    const seg = (p, a, b) => clamp((p - a) / (b - a), 0, 1);
+    const sm = t => t * t * (3 - 2 * t);
+    let on = false, raf = 0, seen = true, step = -1;
+    let tx = 0, ty = 0, mx = 0, my = 0, pmx = 0, sw = 0, swv = 0;
+    const st = root.style;
+    // a layer that fails to load is hidden instead of showing a broken-image box; the copy is unaffected
+    root.querySelectorAll(".bld-scene img").forEach(im => {
+      const hide = () => { im.style.visibility = "hidden"; };
+      if (im.complete && im.naturalWidth === 0 && im.currentSrc) hide(); else im.addEventListener("error", hide);
     });
-  });
-  if (loops.length && "IntersectionObserver" in window) {
-    const vio = new IntersectionObserver(es => es.forEach(en => {
-      const L = loops.find(x => x.box === en.target); if (!L) return;
-      L.seen = en.isIntersecting;
-      if (en.isIntersecting) { if (L.user === "play" || (L.user === null && autoOK())) tryPlay(L); }
-      else if (!L.v.paused) L.v.pause();
-    }), { rootMargin: "120px 0px", threshold: 0.01 });
-    loops.forEach(L => vio.observe(L.box));
-    d.addEventListener("visibilitychange", () => loops.forEach(L => {
-      if (d.hidden) { if (!L.v.paused) L.v.pause(); }
-      else if (L.seen && (L.user === "play" || (L.user === null && autoOK()))) tryPlay(L);
-    }));
-    mqReduce.addEventListener("change", m => { if (m.matches) loops.forEach(L => { if (L.user !== "play") L.v.pause(); }); });
-  }
-
-  /* ---------------------------------------------------------- opening scene: the film frame becomes the project card
-     Scroll-linked only (no wheel capture). Desktop with motion allowed; everything is in normal flow otherwise. */
-  let cineCtl = null;
-  if (cine) cineCtl = initCine(cine);
-  function initCine(root) {
-    const frame = root.querySelector("[data-cine-frame]"), copy = root.querySelector("[data-cine-copy]"), cap = root.querySelector("[data-cine-cap]");
-    let on = false, raf = 0, base = null, cur = 0;
-    function measure() {
-      frame.style.transform = ""; const r = frame.getBoundingClientRect(), top = r.top - root.getBoundingClientRect().top;
-      const vw = html.clientWidth, vh = innerHeight, headH = (head && head.offsetHeight) || 84;
-      const gut = clamp(vw * 0.045, 20, 64); // same as --gut in the CSS
-      const s = clamp(vw >= 1300 ? 0.56 : 0.5, 0.4, 0.6);
-      const w = r.width * s, h = r.height * s;
-      const tx = rtl ? gut : vw - gut - w;
-      const ty = headH + Math.max(24, (vh - headH - h) / 2);
-      base = { x: r.left, y: top, s, dx: tx - r.left, dy: ty - top };
-    }
     function progress() {
       const r = root.getBoundingClientRect(), span = r.height - innerHeight;
       return span > 4 ? clamp(-r.top / span, 0, 1) : 0;
     }
-    function render() {
+    function frame() {
       raf = 0; if (!on) return;
       const p = progress();
-      const t = ease(clamp((p - 0.08) / 0.62, 0, 1));
-      cur = t;
-      const sc = 1 - (1 - base.s) * t;
-      frame.style.transform = `translate3d(${base.dx * t}px, ${base.dy * t}px, 0) scale(${sc})`;
-      const co = clamp(1 - t * 2.2, 0, 1);
-      copy.style.opacity = co; copy.style.transform = `translate3d(0, ${-t * 60}px, 0)`;
-      copy.style.pointerEvents = co < 0.3 ? "none" : "";
-      const ci = clamp((t - 0.78) / 0.22, 0, 1);
-      cap.style.opacity = ci; cap.style.transform = `translate3d(0, ${(1 - ci) * 36}px, 0)`;
-      cap.style.pointerEvents = ci < 0.5 ? "none" : "";
-      root.classList.toggle("is-card", t > 0.98);
+      // A 0-15%: base and first columns · B 15-46%: the frame rises floor by floor · C 46-80%: the envelope, zone by zone · D: settle
+      let s;
+      if (p < 0.15) s = lerp(0.2, 0.26, sm(p / 0.15));   // base slab and the first column stubs are there from the start
+      else if (p < 0.30) s = lerp(0.26, 0.47, sm(seg(p, 0.15, 0.30)));
+      else if (p < 0.34) s = 0.47;
+      else s = lerp(0.47, 1, sm(seg(p, 0.34, 0.46)));
+      const z1 = sm(seg(p, 0.46, 0.62)), z2 = sm(seg(p, 0.55, 0.71)), z3 = sm(seg(p, 0.63, 0.80));
+      const k = lerp(0.22, 1, sm(seg(p, 0.12, 0.42)) * (1 - sm(seg(p, 0.62, 0.86))));  // hook down, then back up
+      st.setProperty("--s", s.toFixed(4));
+      st.setProperty("--z1", z1.toFixed(4)); st.setProperty("--z2", z2.toFixed(4)); st.setProperty("--z3", z3.toFixed(4));
+      st.setProperty("--so", (1 - sm(seg(p, 0.76, 0.82))).toFixed(3));
+      st.setProperty("--go", (0.2 * (1 - sm(seg(p, 0.40, 0.70)))).toFixed(3));  // faint target image of the finished building
+      st.setProperty("--co", lerp(1, 0.5, sm(seg(p, 0.84, 1))).toFixed(3));
+      st.setProperty("--iv", sm(seg(p, 0.86, 1)).toFixed(4));
+      gear.style.setProperty("--k", k.toFixed(4));
+      root.classList.toggle("is-built", p > 0.815);
+      root.classList.toggle("is-ground", p > 0.93);
+      const i = p < 0.15 ? 0 : p < 0.46 ? 1 : p < 0.8 ? 2 : 3;
+      if (i !== step) { step = i; steps.forEach((li, n) => li.classList.toggle("is-on", n <= i)); }
+      bar.style.setProperty("--p", p.toFixed(4));
+      // pointer depth (fine pointers) and a damped swing of the hook from that movement
+      mx = lerp(mx, tx, 0.08); my = lerp(my, ty, 0.08);
+      const vx = mx - pmx; pmx = mx;
+      swv += -0.035 * sw - 0.09 * swv - vx * 9 * dir;
+      sw = clamp(sw + swv, -3, 3);
+      layers.forEach(L => { L.el.style.transform = `translate3d(${(mx * L.d * dir).toFixed(2)}px,${(my * L.d * 0.6).toFixed(2)}px,0)`; });
+      gear.style.setProperty("--sw", sw.toFixed(3) + "deg");
+      if (Math.abs(mx - tx) > 0.002 || Math.abs(my - ty) > 0.002 || Math.abs(swv) > 0.002 || Math.abs(sw) > 0.01) kick();
     }
-    const kick = () => { if (on && !raf) raf = requestAnimationFrame(render); };
+    const kick = () => { if (on && seen && !raf) raf = requestAnimationFrame(frame); };
+    const onMove = e => { if (e.pointerType !== "mouse") return; tx = (e.clientX / innerWidth) * 2 - 1; ty = (e.clientY / innerHeight) * 2 - 1; kick(); };
     function enable() {
-      const want = mqWide.matches && !mqReduce.matches;
-      if (want === on) { if (on) { measure(); kick(); } return; }
-      on = want; root.classList.toggle("is-scrolly", on);
-      if (on) { measure(); kick(); }
-      else { cancelAnimationFrame(raf); raf = 0; [frame, copy, cap].forEach(el => { el.style.transform = ""; el.style.opacity = ""; el.style.pointerEvents = ""; }); }
+      const want = !mqReduce.matches;
+      if (want === on) { kick(); return; }
+      on = want; root.classList.toggle("is-live", on);
+      if (on) kick();
+      else {
+        cancelAnimationFrame(raf); raf = 0;
+        ["--s", "--z1", "--z2", "--z3", "--so", "--co", "--go", "--iv"].forEach(v => st.removeProperty(v));
+        gear.style.removeProperty("--k"); gear.style.removeProperty("--sw");
+        layers.forEach(L => L.el.style.transform = "");
+        root.classList.remove("is-built", "is-ground");
+      }
     }
-    // keyboard users reach the caption: bring the card fully into view when focus enters it
-    cap.addEventListener("focusin", () => {
-      if (!on || cur > 0.98) return;
-      const r = root.getBoundingClientRect(); scrollTo({ top: scrollY + r.top + (r.height - innerHeight), behavior: "instant" });
-    });
-    copy.addEventListener("focusin", () => { if (on && cur > 0.3) scrollTo({ top: scrollY + root.getBoundingClientRect().top, behavior: "instant" }); });
+    if ("IntersectionObserver" in window) new IntersectionObserver(es => { seen = es[0].isIntersecting; kick(); }).observe(root);
     addEventListener("scroll", kick, { passive: true });
-    addEventListener("resize", () => { if (on) { measure(); kick(); } else enable(); });
-    mqWide.addEventListener("change", enable); mqReduce.addEventListener("change", enable);
+    addEventListener("resize", kick);
+    if (mqFine.matches) addEventListener("pointermove", onMove, { passive: true });
+    mqReduce.addEventListener("change", enable);
     enable();
     return { kick, enable };
   }
 
-  /* ---------------------------------------------------------- second scene: the Najran window opens as it arrives */
-  const reelFrame = d.querySelector("[data-reel-frame]");
-  if (reelFrame) {
-    let raf = 0;
-    const live = () => !mqReduce.matches;
-    const render = () => {
-      raf = 0;
-      if (!live()) { reelFrame.style.removeProperty("--r"); return; }
-      const r = reelFrame.getBoundingClientRect(), vh = innerHeight;
-      const t = clamp((vh - r.top) / (vh * 0.85), 0, 1);
-      reelFrame.style.setProperty("--r", (1 - ease(t)).toFixed(4));
-    };
-    const kick = () => { if (!raf) raf = requestAnimationFrame(render); };
-    reelFrame.classList.add("is-live");
-    addEventListener("scroll", kick, { passive: true }); addEventListener("resize", kick);
-    mqReduce.addEventListener("change", kick); render();
-  }
+  /* ---------------------------------------------------------- brand pointer: the original Majal symbol
+     Mouse / fine pointers only. The system pointer is hidden only after the symbol has loaded and the mouse has moved,
+     and only where the page's own cursor would be "none" (links, buttons, the scene); text, fields and the player keep
+     the system cursor. The element follows the exact pointer position (no lag) and never takes clicks. */
+  (function initCursor() {
+    if (!mqFine.matches || matchMedia("(forced-colors: active)").matches) return;
+    const brandImg = d.querySelector(".brand img"); if (!brandImg) return;
+    const el = d.createElement("div"); el.className = "cur"; el.setAttribute("aria-hidden", "true");
+    const im = new Image(); im.alt = ""; im.width = 26; im.height = 31;
+    let armed = false, live = false, x = -99, y = -99, raf = 0, last = null;
+    im.onload = () => { el.appendChild(im); d.body.appendChild(el); armed = true; };
+    im.src = brandImg.getAttribute("src").replace("logo-rev.svg", "mark.svg");
+    const place = () => { raf = 0; el.style.transform = `translate3d(${x}px,${y}px,0)`; };
+    const off = () => { el.classList.remove("is-on"); last = null; };
+    function check(t) {
+      last = t;
+      const hide = getComputedStyle(t).cursor === "none";
+      el.classList.toggle("is-on", live && hide);
+      el.classList.toggle("is-link", !!t.closest("a[href],button,summary,[role=button]"));
+    }
+    addEventListener("pointermove", e => {
+      if (e.pointerType !== "mouse") { if (live) { live = false; html.classList.remove("has-cur"); off(); } return; }
+      if (!armed) return;
+      if (!live) { live = true; html.classList.add("has-cur"); last = null; }
+      x = e.clientX; y = e.clientY; if (!raf) raf = requestAnimationFrame(place);
+      if (e.target !== last && e.target instanceof Element) check(e.target);
+    }, { passive: true });
+    html.addEventListener("mouseleave", off);
+    addEventListener("blur", off);
+    d.addEventListener("scroll", () => { last = null; }, { passive: true });
+    mqFine.addEventListener("change", m => { if (!m.matches) { live = false; html.classList.remove("has-cur"); off(); } });
+  })();
 
   /* ---------------------------------------------------------- film player: loads only on request */
   const dlg = d.querySelector("[data-film-dlg]");
@@ -189,7 +178,6 @@
       e.preventDefault(); opener = a;
       title.textContent = a.dataset.filmTitle || "";
       v.poster = a.dataset.filmPoster || ""; v.src = a.getAttribute("href");
-      loops.forEach(L => { if (!L.v.paused) { L.v.pause(); L.resume = true; } });
       dlg.showModal();
       const p = v.play(); if (p && p.catch) p.catch(() => {});
       v.focus({ preventScroll: true });
@@ -199,15 +187,14 @@
     dlg.addEventListener("click", e => { if (e.target === dlg) close(); });
     dlg.addEventListener("close", () => {
       v.pause(); v.removeAttribute("src"); v.load();
-      loops.forEach(L => { if (L.resume) { L.resume = false; if (L.seen) tryPlay(L); } });
       if (opener) opener.focus();
     });
   }
 
   /* ---------------------------------------------------------- intro (home, once per session) */
   const intro = d.querySelector("[data-intro]");
-  if (intro && !intro.hidden) runIntro(); else cineIn();
-  function cineIn() { if (cine) requestAnimationFrame(() => cine.classList.add("is-in")); }
+  if (intro && !intro.hidden) runIntro(); else sceneIn();
+  function sceneIn() { if (bld) requestAnimationFrame(() => bld.classList.add("is-in")); }
 
   function runIntro() {
     const svg = intro.querySelector("svg");
@@ -219,7 +206,7 @@
     const anims = []; let ended = false, handing = false;
     const canAnimate = typeof Element.prototype.animate === "function";
     const A = (el, kf, o) => { if (!canAnimate || !el) return null; const a = el.animate(kf, Object.assign({ fill: "both", easing: "cubic-bezier(.2,.7,.1,1)" }, o)); anims.push(a); return a; };
-    try { sessionStorage.setItem("mb-intro", "1"); } catch (e) { /* private mode: the intro may repeat, still capped */ }
+    try { sessionStorage.setItem("mb-intro-v3", "1"); } catch (e) { /* private mode: the intro may repeat, still capped */ }
     if (canAnimate) {
       rise.setAttribute("transform", "");
       lit.setAttribute("mask", "url(#mk-rise)");
@@ -239,8 +226,8 @@
     }
     if (mqFine.matches) { addEventListener("pointermove", onMove, { passive: true }); tilt.classList.add("is-live"); }
 
-    const tHand = setTimeout(handoff, canAnimate ? 1500 : 300);
-    const tCap = setTimeout(end, 3000); // hard cap, whatever happens
+    const tHand = setTimeout(handoff, canAnimate ? 1750 : 300);
+    const tCap = setTimeout(end, 3200); // hard cap, whatever happens
     skip.addEventListener("click", () => finishNow());
     const onKey = e => { if (e.key === "Escape") finishNow(); };
     addEventListener("keydown", onKey);
@@ -251,7 +238,7 @@
       if (handing) return; handing = true; clearTimeout(tHand);
       removeEventListener("pointermove", onMove); tilt.style.transform = "";
       lit.removeAttribute("mask");
-      cineIn();
+      sceneIn();
       if (!canAnimate || !brand || mqReduce.matches) return end();
       const a = wrap.getBoundingClientRect(), b = brand.getBoundingClientRect();
       if (!a.width || !b.width) return end();
@@ -269,9 +256,9 @@
       removeEventListener("keydown", onKey); removeEventListener("pointermove", onMove);
       const hadFocus = d.activeElement === skip;
       html.classList.remove("intro-on");
-      intro.remove(); cineIn();
+      intro.remove(); sceneIn();
       if (hadFocus) { const m = d.getElementById("main"); if (m) { m.setAttribute("tabindex", "-1"); m.focus({ preventScroll: true }); } }
-      cineCtl && cineCtl.enable();
+      bldCtl && bldCtl.kick();
     }
   }
 
@@ -339,5 +326,5 @@
   });
 
   /* ---------------------------------------------------------- bfcache */
-  addEventListener("pageshow", e => { if (e.persisted) { headState(); cineCtl && cineCtl.enable(); } });
+  addEventListener("pageshow", e => { if (e.persisted) { headState(); bldCtl && bldCtl.kick(); } });
 })();
